@@ -1,12 +1,15 @@
 const { chromium } = require("playwright");
 
 (async () => {
-  const VUS = 10;
-  const DURATION_MS = 30000;
+  const STAGES = [
+    { name: "Stage 1 - Warm Up (5 VUs)", vus: 5, durationMs: 15000 },
+    { name: "Stage 2 - Normal Load (15 VUs)", vus: 15, durationMs: 20000 },
+    { name: "Stage 3 - Peak Spike (25 VUs)", vus: 25, durationMs: 15000 },
+  ];
   const BASE_URL = "https://o3.openmrs.org";
 
-  console.log("=== OpenMRS 3 API Performance & Load Test ===");
-  console.log(`Target: ${BASE_URL} | Virtual Users: ${VUS} | Duration: ${DURATION_MS / 1000}s\n`);
+  console.log("=== OpenMRS 3 API Multi-Stage Performance & Load Test ===");
+  console.log(`Target: ${BASE_URL} | Total Stages: ${STAGES.length} (Ramp-up 5 -> 15 -> 25 VUs)\n`);
 
   const browser = await chromium.connectOverCDP("http://localhost:9222");
   const context = browser.contexts()[0];
@@ -16,48 +19,50 @@ const { chromium } = require("playwright");
 
   const metrics = {
     session: [],
+    location: [],
     patientSearch: [],
     errors: 0,
     totalRequests: 0,
   };
 
-  const endTime = Date.now() + DURATION_MS;
-
-  const runVirtualUser = async () => {
-    while (Date.now() < endTime) {
-      const res1 = await page.evaluate(async (url) => {
-        const start = performance.now();
-        const r = await fetch(url);
+  const hitEndpoint = async (url, bucket) => {
+    const res = await page.evaluate(async (targetUrl) => {
+      const start = performance.now();
+      try {
+        const r = await fetch(targetUrl);
         return { status: r.status, duration: performance.now() - start };
-      }, `${BASE_URL}/openmrs/ws/rest/v1/session`);
-
-      metrics.totalRequests++;
-      if (res1.status >= 200 && res1.status < 300) {
-        metrics.session.push(res1.duration);
-      } else {
-        metrics.errors++;
+      } catch (e) {
+        return { status: 0, duration: performance.now() - start };
       }
+    }, url);
 
-      const res2 = await page.evaluate(async (url) => {
-        const start = performance.now();
-        const r = await fetch(url);
-        return { status: r.status, duration: performance.now() - start };
-      }, `${BASE_URL}/openmrs/ws/rest/v1/patient?q=AutoQA&v=default`);
-
-      metrics.totalRequests++;
-      if (res2.status >= 200 && res2.status < 300) {
-        metrics.patientSearch.push(res2.duration);
-      } else {
-        metrics.errors++;
-      }
-
-      await new Promise((r) => setTimeout(r, 1000));
+    metrics.totalRequests++;
+    if (res.status >= 200 && res.status < 300) {
+      bucket.push(res.duration);
+    } else {
+      metrics.errors++;
     }
   };
 
-  const startTest = Date.now();
-  await Promise.all(Array.from({ length: VUS }, () => runVirtualUser()));
-  const elapsedSec = (Date.now() - startTest) / 1000;
+  const startAll = Date.now();
+
+  for (const stage of STAGES) {
+    console.log(`Running ${stage.name} for ${stage.durationMs / 1000}s...`);
+    const stageEnd = Date.now() + stage.durationMs;
+
+    const worker = async () => {
+      while (Date.now() < stageEnd) {
+        await hitEndpoint(`${BASE_URL}/openmrs/ws/rest/v1/session`, metrics.session);
+        await hitEndpoint(`${BASE_URL}/openmrs/ws/rest/v1/location?tag=Login%20Location`, metrics.location);
+        await hitEndpoint(`${BASE_URL}/openmrs/ws/rest/v1/patient?q=AutoQA&v=default`, metrics.patientSearch);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    };
+
+    await Promise.all(Array.from({ length: stage.vus }, () => worker()));
+  }
+
+  const elapsedSec = (Date.now() - startAll) / 1000;
 
   const calcStats = (arr) => {
     if (!arr.length) return { count: 0, avg: 0, min: 0, max: 0, p95: 0 };
@@ -73,14 +78,15 @@ const { chromium } = require("playwright");
     };
   };
 
-  const allDurations = [...metrics.session, ...metrics.patientSearch];
+  const allDurations = [...metrics.session, ...metrics.location, ...metrics.patientSearch];
   const overall = calcStats(allDurations);
   const sessionStats = calcStats(metrics.session);
+  const locationStats = calcStats(metrics.location);
   const searchStats = calcStats(metrics.patientSearch);
   const rps = (metrics.totalRequests / elapsedSec).toFixed(2);
   const errorRate = ((metrics.errors / metrics.totalRequests) * 100).toFixed(2);
 
-  console.log("--- PERFORMANCE TEST SUMMARY ---");
+  console.log("\n--- MULTI-STAGE PERFORMANCE SUMMARY ---");
   console.log(`Total Requests   : ${metrics.totalRequests}`);
   console.log(`Elapsed Time     : ${elapsedSec.toFixed(2)} s`);
   console.log(`Throughput (RPS) : ${rps} req/s`);
@@ -96,6 +102,14 @@ const { chromium } = require("playwright");
       "p95 (ms)": sessionStats.p95,
       "Min (ms)": sessionStats.min,
       "Max (ms)": sessionStats.max,
+    },
+    {
+      Endpoint: "GET /ws/rest/v1/location",
+      Samples: locationStats.count,
+      "Avg (ms)": locationStats.avg,
+      "p95 (ms)": locationStats.p95,
+      "Min (ms)": locationStats.min,
+      "Max (ms)": locationStats.max,
     },
     {
       Endpoint: "GET /ws/rest/v1/patient?q=AutoQA",
